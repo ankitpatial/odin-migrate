@@ -1,6 +1,6 @@
 # odin-migrate
 
-Claude code assiste port of [dbmate](https://github.com/amacneil/dbmate) for Odin apps.
+Claude code assisted port of [dbmate](https://github.com/amacneil/dbmate) for Odin apps.
 
 Currently supports **PostgreSQL**.
 
@@ -167,6 +167,19 @@ Migration files use plain SQL with marker comments:
 
 Files are named with a timestamp prefix: `YYYYMMDDHHMMSS_description.sql`
 
+### Disabling transaction wrapping
+
+Some PostgreSQL operations cannot run inside a transaction (e.g., `CREATE INDEX CONCURRENTLY`,
+`ALTER TYPE ... ADD VALUE`). Add `transaction:false` to the marker line:
+
+```sql
+-- migrate:up transaction:false
+ALTER TYPE status ADD VALUE 'archived';
+
+-- migrate:down transaction:false
+-- PostgreSQL does not support removing enum values
+```
+
 ## Using as a library
 
 The core `omg` package can be imported directly into your Odin project:
@@ -196,3 +209,36 @@ main :: proc() {
 ```
 
 All library functions return data instead of printing, so the caller controls output.
+
+## Embedding migrations in a binary
+
+Use Odin's `#load_directory` to embed all migration files at compile time,
+then use `load_directory_migrations` to parse them. The compiled binary
+contains all migrations — no external files needed at runtime:
+
+```odin
+import omg "path/to/odin-migrate"
+import "path/to/odin-migrate/pg"
+
+// Embed entire migrations directory at compile time
+MIGRATIONS :: #load_directory("db/migrations")
+
+main :: proc() {
+    config := omg.default_config()
+    config.database_url = "postgres://user:pass@localhost:5432/myapp?sslmode=disable"
+    config.no_dump_schema = true // no filesystem access at runtime
+
+    driver := pg.make_driver()
+    db, err := omg.make_db(config, driver)
+    if err != nil { /* handle */ }
+    defer omg.db_close(&db)
+
+    // Parse embedded migrations (filters .sql, sorts by version)
+    migrations, parse_err := omg.load_directory_migrations(MIGRATIONS)
+    if parse_err != nil { /* handle */ }
+
+    // Create DB + run embedded migrations
+    created, result, up_err := omg.db_up_with(&db, migrations[:])
+    if up_err != nil { /* handle */ }
+}
+```

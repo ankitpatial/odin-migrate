@@ -296,36 +296,74 @@ pg_dump_schema :: proc(
 		return odbmate.Db_Error{message = "pg_dump not found in PATH or common locations"}
 	}
 
-	// Build pg_dump command arguments
-	args := [?]string {
-		pg_dump_path,
+	// Build argument array — no shell involved, prevents command injection
+	path_c := strings.clone_to_cstring(pg_dump_path, context.temp_allocator)
+	url_c := strings.clone_to_cstring(parsed_url.raw, context.temp_allocator)
+
+	argv := [?]cstring {
+		path_c,
 		"--format=plain",
 		"--encoding=UTF8",
 		"--schema-only",
 		"--no-privileges",
 		"--no-owner",
-		parsed_url.raw,
+		url_c,
+		nil, // sentinel
 	}
 
-	// Execute pg_dump using libc popen
-	cmd := strings.join(args[:], " ", context.temp_allocator)
-	cmd_c := strings.clone_to_cstring(cmd, context.temp_allocator)
-
-	fp := _popen(cmd_c, "r")
-	if fp == nil {
-		return odbmate.Db_Error{message = "failed to execute pg_dump"}
+	// Create pipe for stdout capture
+	pipe_fds: [2]c.int
+	if _pipe(&pipe_fds) != 0 {
+		return odbmate.Db_Error{message = "failed to create pipe for pg_dump"}
 	}
-	defer _pclose(fp)
 
-	// Read output
+	// Set up file actions: child writes stdout to pipe
+	file_actions: Spawn_File_Actions
+	_posix_spawn_file_actions_init(&file_actions)
+	defer _posix_spawn_file_actions_destroy(&file_actions)
+
+	_posix_spawn_file_actions_adddup2(&file_actions, pipe_fds[1], 1)  // stdout -> write end
+	_posix_spawn_file_actions_addclose(&file_actions, pipe_fds[0])  // close read end in child
+	_posix_spawn_file_actions_addclose(&file_actions, pipe_fds[1])  // close original write fd in child after dup2
+
+	// Spawn pg_dump — inherit parent environment for PATH, PGPASSWORD, SSL, locale etc.
+	pid: c.int
+	spawn_rc := _posix_spawn(&pid, path_c, &file_actions, nil, raw_data(&argv), _get_environ()^)
+	_close(pipe_fds[1]) // close write end in parent
+
+	if spawn_rc != 0 {
+		_close(pipe_fds[0])
+		return odbmate.Db_Error{message = "failed to spawn pg_dump"}
+	}
+
+	// Read all output from pipe
 	output := strings.builder_make(context.temp_allocator)
 	buf: [4096]byte
 	for {
-		n := _fread(&buf[0], 1, len(buf), fp)
+		n := _read(pipe_fds[0], &buf[0], c.size_t(len(buf)))
 		if n <= 0 {
 			break
 		}
 		strings.write_bytes(&output, buf[:n])
+	}
+	_close(pipe_fds[0])
+
+	// Wait for child to finish (retry on EINTR)
+	wait_status: c.int
+	for {
+		rc := _waitpid(pid, &wait_status, 0)
+		if rc != -1 { break }
+		// EINTR = 4 on both macOS and Linux; retry
+		if _errno()^ == 4 { continue }
+		return odbmate.Db_Error{message = "waitpid failed for pg_dump"}
+	}
+
+	// Extract exit code: WIFEXITED(s) && WEXITSTATUS(s)
+	// On POSIX: exited normally if (status & 0x7F) == 0, exit code is (status >> 8) & 0xFF
+	exited_normally := (wait_status & 0x7F) == 0
+	exit_code := (wait_status >> 8) & 0xFF
+	if !exited_normally || exit_code != 0 {
+		return odbmate.Db_Error{message = fmt.tprintf("pg_dump failed with exit code %d", exit_code)}
 	}
 
 	schema := strip_pg_dump_artifacts(strings.to_string(output))
@@ -374,8 +412,8 @@ pg_dump_schema :: proc(
 	}
 
 	// Write to file
-	ok := os.write_entire_file(schema_file, transmute([]byte)schema)
-	if !ok {
+	write_err := os.write_entire_file(schema_file, transmute([]byte)schema)
+	if write_err != nil {
 		return odbmate.IO_Error {
 			message = fmt.tprintf("failed to write schema file: %s", schema_file),
 		}
@@ -386,8 +424,8 @@ pg_dump_schema :: proc(
 
 @(private)
 pg_load_schema :: proc(conn: rawptr, schema_file: string) -> odbmate.Error {
-	data, ok := os.read_entire_file(schema_file, context.temp_allocator)
-	if !ok {
+	data, read_err := os.read_entire_file(schema_file, context.temp_allocator)
+	if read_err != nil {
 		return odbmate.IO_Error {
 			message = fmt.tprintf("failed to read schema file: %s", schema_file),
 		}
@@ -405,20 +443,32 @@ pg_load_schema :: proc(conn: rawptr, schema_file: string) -> odbmate.Error {
 
 @(private)
 find_pg_dump :: proc() -> string {
-	paths := [?]string {
+	// Check common known locations first
+	known_paths := [?]string {
 		"/opt/homebrew/opt/libpq/bin/pg_dump",
 		"/usr/local/opt/libpq/bin/pg_dump",
 		"/usr/bin/pg_dump",
 		"/usr/local/bin/pg_dump",
 	}
 
-	for p in paths {
+	for p in known_paths {
 		if os.exists(p) {
 			return p
 		}
 	}
 
-	return "pg_dump"
+	// Search PATH directories (posix_spawn requires an absolute path)
+	path_env, found := os.lookup_env("PATH", context.temp_allocator)
+	if found {
+		for dir in strings.split_iterator(&path_env, ":") {
+			candidate := filepath.join({dir, "pg_dump"}, context.temp_allocator) or_else ""
+			if candidate != "" && os.exists(candidate) {
+				return candidate
+			}
+		}
+	}
+
+	return ""
 }
 
 // strip_pg_dump_artifacts removes lines that can cause compatibility issues:
@@ -454,17 +504,84 @@ strip_pg_dump_artifacts :: proc(input: string) -> string {
 	return strings.to_string(b)
 }
 
-// libc popen/pclose for running external commands
+// POSIX APIs for spawning processes safely (no shell interpretation)
 foreign import libc "system:c"
 
 @(default_calling_convention = "c")
 foreign libc {
-	@(link_name = "popen")
-	_popen :: proc(command: cstring, mode: cstring) -> rawptr ---
+	@(link_name = "pipe")
+	_pipe :: proc(fds: ^[2]c.int) -> c.int ---
 
-	@(link_name = "pclose")
-	_pclose :: proc(stream: rawptr) -> c.int ---
+	@(link_name = "posix_spawn")
+	_posix_spawn :: proc(
+		pid: ^c.int,
+		path: cstring,
+		file_actions: rawptr,
+		attrp: rawptr,
+		argv: [^]cstring,
+		envp: [^]cstring,
+	) -> c.int ---
 
-	@(link_name = "fread")
-	_fread :: proc(ptr: rawptr, size: c.size_t, nmemb: c.size_t, stream: rawptr) -> c.size_t ---
+	@(link_name = "posix_spawn_file_actions_init")
+	_posix_spawn_file_actions_init :: proc(file_actions: rawptr) -> c.int ---
+
+	@(link_name = "posix_spawn_file_actions_destroy")
+	_posix_spawn_file_actions_destroy :: proc(file_actions: rawptr) -> c.int ---
+
+	@(link_name = "posix_spawn_file_actions_adddup2")
+	_posix_spawn_file_actions_adddup2 :: proc(file_actions: rawptr, fd: c.int, newfd: c.int) -> c.int ---
+
+	@(link_name = "posix_spawn_file_actions_addclose")
+	_posix_spawn_file_actions_addclose :: proc(file_actions: rawptr, fd: c.int) -> c.int ---
+
+	@(link_name = "read")
+	_read :: proc(fd: c.int, buf: rawptr, count: c.size_t) -> c.ssize_t ---
+
+	@(link_name = "close")
+	_close :: proc(fd: c.int) -> c.int ---
+
+	@(link_name = "waitpid")
+	_waitpid :: proc(pid: c.int, status: ^c.int, options: c.int) -> c.int ---
+
+}
+
+// Access the process environment for posix_spawn.
+// macOS: _NSGetEnviron() returns char***; Linux: extern char **environ.
+when ODIN_OS == .Darwin {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(link_name = "_NSGetEnviron")
+		_get_environ :: proc() -> ^[^]cstring ---
+	}
+} else {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(link_name = "environ")
+		_environ_var: [^]cstring
+	}
+
+	_get_environ :: proc() -> ^[^]cstring {
+		return &_environ_var
+	}
+}
+
+// errno accessor — platform-specific symbol names
+when ODIN_OS == .Darwin {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(link_name = "__error")
+		_errno :: proc() -> ^c.int ---
+	}
+} else when ODIN_OS == .Linux {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(link_name = "__errno_location")
+		_errno :: proc() -> ^c.int ---
+	}
+}
+
+// Size of posix_spawn_file_actions_t is platform-dependent.
+// macOS: 8 bytes (opaque pointer), Linux (glibc): ~80 bytes. 128 bytes covers all platforms.
+Spawn_File_Actions :: struct #raw_union {
+	_data: [128]byte,
 }

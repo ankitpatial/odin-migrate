@@ -4,7 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 
-import ".."
+import odbmate ".."
 import "../pg"
 
 VERSION :: "0.1.0"
@@ -173,13 +173,27 @@ build_config :: proc(opts: Options) -> odbmate.Config {
 // --- Command implementations ---
 
 cmd_new :: proc(args: []string, config: odbmate.Config) {
-	// Find positional argument (migration name) -- first arg that doesn't start with -
+	// Find positional argument (migration name) -- skip flags and their values
 	name := ""
-	for arg in args {
-		if !strings.has_prefix(arg, "-") {
-			name = arg
-			break
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		// Skip known flags that take a value
+		if arg == "--url" || arg == "-u" ||
+		   arg == "--migrations-dir" || arg == "-d" ||
+		   arg == "--schema-file" || arg == "-s" ||
+		   arg == "--migrations-table" ||
+		   arg == "--wait-timeout" {
+			i += 2 // skip flag + its value
+			continue
 		}
+		// Skip boolean flags and --key=value forms
+		if strings.has_prefix(arg, "-") {
+			i += 1
+			continue
+		}
+		name = arg
+		break
 	}
 
 	if name == "" {
@@ -196,8 +210,8 @@ cmd_new :: proc(args: []string, config: odbmate.Config) {
 	path := odbmate.new_migration_path(config.migrations_dir, name)
 	template := odbmate.migration_template()
 
-	ok := os.write_entire_file(path, transmute([]byte)template)
-	if !ok {
+	write_err := os.write_entire_file(path, transmute([]byte)template)
+	if write_err != nil {
 		fmt.eprintfln("Error: failed to create migration file: %s", path)
 		os.exit(1)
 	}

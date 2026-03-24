@@ -1,1 +1,4 @@
 /.claude
+/bin/
+.DS_Store
+/docs/superpowers/

@@ -152,47 +152,45 @@ db_drop :: proc(db: ^DB) -> (dropped: bool, err: Error) {
 	return true, nil
 }
 
-// migrate runs all pending up migrations.
+// --- Core "_with" variants: accept caller-supplied migrations ---
+// Use these when migrations are embedded or loaded from a non-filesystem source.
+
+// db_migrate_with runs pending up migrations from the supplied list.
 @(require_results)
-db_migrate :: proc(db: ^DB) -> (result: Migrate_Result, err: Error) {
+db_migrate_with :: proc(db: ^DB, all_migrations: []Migration) -> (result: Migrate_Result, err: Error) {
 	result.applied = make([dynamic]string)
 
-	// Ensure migrations table exists
 	table_err := db.driver.create_migrations_table(db.conn, db.config.migrations_table)
 	if table_err != nil {
 		return result, table_err
-	}
-
-	// Find all migration files
-	all_migrations, find_err := find_migrations(db.config.migrations_dir)
-	if find_err != nil {
-		return result, find_err
 	}
 
 	if len(all_migrations) == 0 {
 		return result, nil
 	}
 
-	// Get applied versions
 	applied, sel_err := db.driver.select_migrations(db.conn, db.config.migrations_table, context.allocator)
 	if sel_err != nil {
 		return result, sel_err
 	}
 	defer delete(applied)
 
-	// Build a set of applied versions
 	applied_set := make(map[string]bool, len(applied), context.temp_allocator)
 	for v in applied {
 		applied_set[v] = true
 	}
 
-	// Apply pending migrations
-	for &m in all_migrations {
+	for m in all_migrations {
 		if m.version in applied_set {
 			continue
 		}
 
-		exec_err := db.driver.exec_in_tx(db.conn, m.up_sql)
+		exec_err: Error
+		if m.up_no_transaction {
+			exec_err = db.driver.exec(db.conn, m.up_sql)
+		} else {
+			exec_err = db.driver.exec_in_tx(db.conn, m.up_sql)
+		}
 		if exec_err != nil {
 			return result, exec_err
 		}
@@ -205,7 +203,6 @@ db_migrate :: proc(db: ^DB) -> (result: Migrate_Result, err: Error) {
 		append(&result.applied, m.name)
 	}
 
-	// Auto-dump schema
 	if !db.config.no_dump_schema && len(result.applied) > 0 {
 		dump_err := db_dump(db)
 		if dump_err != nil {
@@ -216,46 +213,35 @@ db_migrate :: proc(db: ^DB) -> (result: Migrate_Result, err: Error) {
 	return result, nil
 }
 
-// up creates the database (if needed) and runs all pending migrations.
-// Returns whether the database was created, plus the migration result.
+// db_up_with creates the database (if needed) and runs pending migrations from the supplied list.
 @(require_results)
-db_up :: proc(db: ^DB) -> (was_created: bool, mig_result: Migrate_Result, err: Error) {
-	// Create database if it doesn't exist
+db_up_with :: proc(db: ^DB, all_migrations: []Migration) -> (was_created: bool, mig_result: Migrate_Result, err: Error) {
 	create_err: Error
 	was_created, create_err = db_create(db)
 	if create_err != nil {
 		return false, {}, create_err
 	}
 
-	// Open connection to the target database
 	open_err := db_open(db)
 	if open_err != nil {
 		return was_created, {}, open_err
 	}
 
 	migrate_err: Error
-	mig_result, migrate_err = db_migrate(db)
+	mig_result, migrate_err = db_migrate_with(db, all_migrations)
 	return was_created, mig_result, migrate_err
 }
 
-// rollback rolls back the most recent migration.
+// db_rollback_with rolls back the most recent migration using the supplied list.
 @(require_results)
-db_rollback :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
+db_rollback_with :: proc(db: ^DB, all_migrations: []Migration) -> (result: Rollback_Result, err: Error) {
 	result.rolled_back = make([dynamic]string)
 
-	// Ensure migrations table exists
 	table_err := db.driver.create_migrations_table(db.conn, db.config.migrations_table)
 	if table_err != nil {
 		return result, table_err
 	}
 
-	// Find all migration files
-	all_migrations, find_err := find_migrations(db.config.migrations_dir)
-	if find_err != nil {
-		return result, find_err
-	}
-
-	// Get applied versions
 	applied, sel_err := db.driver.select_migrations(db.conn, db.config.migrations_table, context.allocator)
 	if sel_err != nil {
 		return result, sel_err
@@ -266,17 +252,20 @@ db_rollback :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
 		return result, nil
 	}
 
-	// Find the latest applied version
 	latest_version := applied[len(applied) - 1]
 
-	// Find the matching migration file
-	for &m in all_migrations {
+	for m in all_migrations {
 		if m.version == latest_version {
 			if m.down_sql == "" {
 				return result, Db_Error{message = "migration has no down SQL"}
 			}
 
-			exec_err := db.driver.exec_in_tx(db.conn, m.down_sql)
+			exec_err: Error
+			if m.down_no_transaction {
+				exec_err = db.driver.exec(db.conn, m.down_sql)
+			} else {
+				exec_err = db.driver.exec_in_tx(db.conn, m.down_sql)
+			}
 			if exec_err != nil {
 				return result, exec_err
 			}
@@ -288,7 +277,6 @@ db_rollback :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
 
 			append(&result.rolled_back, m.name)
 
-			// Auto-dump schema
 			if !db.config.no_dump_schema {
 				dump_err := db_dump(db)
 				if dump_err != nil {
@@ -303,24 +291,16 @@ db_rollback :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
 	return result, Db_Error{message = "migration file not found for latest applied version"}
 }
 
-// down rolls back ALL applied migrations in reverse order.
+// db_down_with rolls back ALL applied migrations in reverse order using the supplied list.
 @(require_results)
-db_down :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
+db_down_with :: proc(db: ^DB, all_migrations: []Migration) -> (result: Rollback_Result, err: Error) {
 	result.rolled_back = make([dynamic]string)
 
-	// Ensure migrations table exists
 	table_err := db.driver.create_migrations_table(db.conn, db.config.migrations_table)
 	if table_err != nil {
 		return result, table_err
 	}
 
-	// Find all migration files
-	all_migrations, find_err := find_migrations(db.config.migrations_dir)
-	if find_err != nil {
-		return result, find_err
-	}
-
-	// Get applied versions
 	applied, sel_err := db.driver.select_migrations(db.conn, db.config.migrations_table, context.allocator)
 	if sel_err != nil {
 		return result, sel_err
@@ -331,24 +311,29 @@ db_down :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
 		return result, nil
 	}
 
-	// Build migration lookup
-	migration_map := make(map[string]^Migration, len(all_migrations), context.temp_allocator)
-	for &m in all_migrations {
-		migration_map[m.version] = &m
+	// Build index lookup by version
+	migration_map := make(map[string]int, len(all_migrations), context.temp_allocator)
+	for m, idx in all_migrations {
+		migration_map[m.version] = idx
 	}
 
-	// Roll back in reverse order
 	#reverse for version in applied {
-		m, ok := migration_map[version]
+		idx, ok := migration_map[version]
 		if !ok {
 			return result, Db_Error{message = "migration file not found for applied version"}
 		}
+		m := all_migrations[idx]
 
 		if m.down_sql == "" {
 			return result, Db_Error{message = "migration has no down SQL"}
 		}
 
-		exec_err := db.driver.exec_in_tx(db.conn, m.down_sql)
+		exec_err: Error
+		if m.down_no_transaction {
+			exec_err = db.driver.exec(db.conn, m.down_sql)
+		} else {
+			exec_err = db.driver.exec_in_tx(db.conn, m.down_sql)
+		}
 		if exec_err != nil {
 			return result, exec_err
 		}
@@ -361,7 +346,6 @@ db_down :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
 		append(&result.rolled_back, m.name)
 	}
 
-	// Auto-dump schema
 	if !db.config.no_dump_schema && len(result.rolled_back) > 0 {
 		dump_err := db_dump(db)
 		if dump_err != nil {
@@ -372,36 +356,27 @@ db_down :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
 	return result, nil
 }
 
-// status returns the status of all migrations.
+// db_status_with returns the status of all supplied migrations.
 @(require_results)
-db_status :: proc(db: ^DB, allocator := context.allocator) -> (entries: [dynamic]Status_Entry, err: Error) {
+db_status_with :: proc(db: ^DB, all_migrations: []Migration, allocator := context.allocator) -> (entries: [dynamic]Status_Entry, err: Error) {
 	entries = make([dynamic]Status_Entry, allocator)
 
-	// Ensure migrations table exists
 	table_err := db.driver.create_migrations_table(db.conn, db.config.migrations_table)
 	if table_err != nil {
 		return entries, table_err
 	}
 
-	// Find all migration files
-	all_migrations, find_err := find_migrations(db.config.migrations_dir)
-	if find_err != nil {
-		return entries, find_err
-	}
-
-	// Get applied versions
 	applied, sel_err := db.driver.select_migrations(db.conn, db.config.migrations_table, context.temp_allocator)
 	if sel_err != nil {
 		return entries, sel_err
 	}
 
-	// Build applied set
 	applied_set := make(map[string]bool, len(applied), context.temp_allocator)
 	for v in applied {
 		applied_set[v] = true
 	}
 
-	for &m in all_migrations {
+	for m in all_migrations {
 		append(
 			&entries,
 			Status_Entry{version = m.version, name = m.name, applied = m.version in applied_set},
@@ -409,6 +384,63 @@ db_status :: proc(db: ^DB, allocator := context.allocator) -> (entries: [dynamic
 	}
 
 	return entries, nil
+}
+
+// --- Filesystem-based convenience procs (delegate to _with variants) ---
+
+// db_migrate finds migrations on disk and applies all pending.
+@(require_results)
+db_migrate :: proc(db: ^DB) -> (result: Migrate_Result, err: Error) {
+	all_migrations, find_err := find_migrations(db.config.migrations_dir)
+	if find_err != nil {
+		return {applied = make([dynamic]string)}, find_err
+	}
+
+	return db_migrate_with(db, all_migrations[:])
+}
+
+// db_up creates the database (if needed) and runs all pending migrations from disk.
+@(require_results)
+db_up :: proc(db: ^DB) -> (was_created: bool, mig_result: Migrate_Result, err: Error) {
+	all_migrations, find_err := find_migrations(db.config.migrations_dir)
+	if find_err != nil {
+		return false, {}, find_err
+	}
+
+	return db_up_with(db, all_migrations[:])
+}
+
+// db_rollback rolls back the most recent migration using files from disk.
+@(require_results)
+db_rollback :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
+	all_migrations, find_err := find_migrations(db.config.migrations_dir)
+	if find_err != nil {
+		return {rolled_back = make([dynamic]string)}, find_err
+	}
+
+	return db_rollback_with(db, all_migrations[:])
+}
+
+// db_down rolls back ALL applied migrations using files from disk.
+@(require_results)
+db_down :: proc(db: ^DB) -> (result: Rollback_Result, err: Error) {
+	all_migrations, find_err := find_migrations(db.config.migrations_dir)
+	if find_err != nil {
+		return {rolled_back = make([dynamic]string)}, find_err
+	}
+
+	return db_down_with(db, all_migrations[:])
+}
+
+// db_status returns the status of all migrations found on disk.
+@(require_results)
+db_status :: proc(db: ^DB, allocator := context.allocator) -> (entries: [dynamic]Status_Entry, err: Error) {
+	all_migrations, find_err := find_migrations(db.config.migrations_dir)
+	if find_err != nil {
+		return make([dynamic]Status_Entry, allocator), find_err
+	}
+
+	return db_status_with(db, all_migrations[:], allocator)
 }
 
 // dump writes the current schema to the schema file.
