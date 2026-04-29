@@ -179,9 +179,12 @@ cmd_new :: proc(args: []string, config: odbmate.Config) {
 	for i < len(args) {
 		arg := args[i]
 		// Skip known flags that take a value
-		if arg == "--url" || arg == "-u" ||
-		   arg == "--migrations-dir" || arg == "-d" ||
-		   arg == "--schema-file" || arg == "-s" ||
+		if arg == "--url" ||
+		   arg == "-u" ||
+		   arg == "--migrations-dir" ||
+		   arg == "-d" ||
+		   arg == "--schema-file" ||
+		   arg == "-s" ||
 		   arg == "--migrations-table" ||
 		   arg == "--wait-timeout" {
 			i += 2 // skip flag + its value
